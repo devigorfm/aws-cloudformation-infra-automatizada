@@ -1,0 +1,290 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Desafio DIO - Infraestrutura automatizada com AWS CloudFormation.
+  Cria uma VPC com duas subnets publicas em AZs diferentes, um Application
+  Load Balancer e um Auto Scaling Group com servidores web (Apache)
+  configurados automaticamente via UserData.
+
+Parameters:
+  NomeProjeto:
+    Type: String
+    Default: dio-infra-web
+    AllowedPattern: "^[a-z0-9-]+$"
+    ConstraintDescription: Use apenas letras minusculas, numeros e hifens.
+    Description: Prefixo usado no nome e nas tags dos recursos.
+
+  TipoInstancia:
+    Type: String
+    Default: t3.micro
+    AllowedValues:
+      - t2.micro
+      - t3.micro
+      - t3.small
+    Description: Tipo das instancias EC2.
+
+  CapacidadeDesejada:
+    Type: Number
+    Default: 2
+    MinValue: 1
+    MaxValue: 4
+    Description: Quantidade de instancias que o Auto Scaling deve manter.
+
+  CidrVpc:
+    Type: String
+    Default: 10.0.0.0/16
+    Description: Bloco CIDR da VPC.
+
+  AmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+    Description: AMI mais recente do Amazon Linux 2023 (buscada automaticamente no SSM).
+
+Resources:
+  # ===============================================================
+  # REDE
+  # ===============================================================
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: !Ref CidrVpc
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - Key: Name
+          Value: !Sub "${NomeProjeto}-vpc"
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+        - Key: Name
+          Value: !Sub "${NomeProjeto}-igw"
+
+  AnexoInternetGateway:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref Vpc
+      InternetGatewayId: !Ref InternetGateway
+
+  SubnetPublicaA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      CidrBlock: !Select [0, !Cidr [!Ref CidrVpc, 4, 8]]
+      MapPublicIpOnLaunch: true
+      Tags:
+        - Key: Name
+          Value: !Sub "${NomeProjeto}-publica-a"
+
+  SubnetPublicaB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      CidrBlock: !Select [1, !Cidr [!Ref CidrVpc, 4, 8]]
+      MapPublicIpOnLaunch: true
+      Tags:
+        - Key: Name
+          Value: !Sub "${NomeProjeto}-publica-b"
+
+  TabelaRotasPublica:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags:
+        - Key: Name
+          Value: !Sub "${NomeProjeto}-rotas-publicas"
+
+  RotaInternet:
+    Type: AWS::EC2::Route
+    DependsOn: AnexoInternetGateway
+    Properties:
+      RouteTableId: !Ref TabelaRotasPublica
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  AssociacaoSubnetA:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref SubnetPublicaA
+      RouteTableId: !Ref TabelaRotasPublica
+
+  AssociacaoSubnetB:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref SubnetPublicaB
+      RouteTableId: !Ref TabelaRotasPublica
+
+  # ===============================================================
+  # SEGURANCA
+  # ===============================================================
+  SgLoadBalancer:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Libera HTTP da internet para o Load Balancer
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+      Tags:
+        - Key: Name
+          Value: !Sub "${NomeProjeto}-sg-alb"
+
+  SgServidoresWeb:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Libera HTTP somente a partir do Load Balancer
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          SourceSecurityGroupId: !Ref SgLoadBalancer
+      Tags:
+        - Key: Name
+          Value: !Sub "${NomeProjeto}-sg-web"
+
+  # Permite acesso as instancias pelo Session Manager (sem abrir porta 22)
+  RoleInstancias:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+
+  PerfilInstancias:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles:
+        - !Ref RoleInstancias
+
+  # ===============================================================
+  # COMPUTACAO
+  # ===============================================================
+  LaunchTemplateWeb:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateName: !Sub "${NomeProjeto}-lt"
+      LaunchTemplateData:
+        ImageId: !Ref AmiId
+        InstanceType: !Ref TipoInstancia
+        IamInstanceProfile:
+          Arn: !GetAtt PerfilInstancias.Arn
+        SecurityGroupIds:
+          - !Ref SgServidoresWeb
+        MetadataOptions:
+          HttpTokens: required
+        TagSpecifications:
+          - ResourceType: instance
+            Tags:
+              - Key: Name
+                Value: !Sub "${NomeProjeto}-web"
+        UserData:
+          Fn::Base64: !Sub |
+            #!/bin/bash
+            dnf install -y httpd
+            TOKEN=$(curl -s -X PUT "http://169.254.169.254/latest/api/token" -H "X-aws-ec2-metadata-token-ttl-seconds: 300")
+            INSTANCIA=$(curl -s -H "X-aws-ec2-metadata-token: $TOKEN" http://169.254.169.254/latest/meta-data/instance-id)
+            AZ=$(curl -s -H "X-aws-ec2-metadata-token: $TOKEN" http://169.254.169.254/latest/meta-data/placement/availability-zone)
+            cat > /var/www/html/index.html <<EOF
+            <html><body style="font-family:sans-serif;text-align:center;margin-top:60px">
+            <h1>Infraestrutura automatizada com CloudFormation</h1>
+            <p>Projeto: ${NomeProjeto}</p>
+            <p>Instancia: $INSTANCIA</p>
+            <p>Zona de disponibilidade: $AZ</p>
+            </body></html>
+            EOF
+            systemctl enable --now httpd
+
+  LoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Name: !Sub "${NomeProjeto}-alb"
+      Type: application
+      Scheme: internet-facing
+      Subnets:
+        - !Ref SubnetPublicaA
+        - !Ref SubnetPublicaB
+      SecurityGroups:
+        - !Ref SgLoadBalancer
+
+  TargetGroupWeb:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: !Sub "${NomeProjeto}-tg"
+      VpcId: !Ref Vpc
+      Protocol: HTTP
+      Port: 80
+      TargetType: instance
+      HealthCheckPath: /
+      HealthCheckIntervalSeconds: 15
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+
+  ListenerHttp:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref LoadBalancer
+      Protocol: HTTP
+      Port: 80
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref TargetGroupWeb
+
+  AutoScalingWeb:
+    Type: AWS::AutoScaling::AutoScalingGroup
+    DependsOn: RotaInternet
+    Properties:
+      AutoScalingGroupName: !Sub "${NomeProjeto}-asg"
+      MinSize: "1"
+      MaxSize: "4"
+      DesiredCapacity: !Ref CapacidadeDesejada
+      VPCZoneIdentifier:
+        - !Ref SubnetPublicaA
+        - !Ref SubnetPublicaB
+      LaunchTemplate:
+        LaunchTemplateId: !Ref LaunchTemplateWeb
+        Version: !GetAtt LaunchTemplateWeb.LatestVersionNumber
+      TargetGroupARNs:
+        - !Ref TargetGroupWeb
+      HealthCheckType: ELB
+      HealthCheckGracePeriod: 120
+
+  # Escala automaticamente para manter a CPU media em torno de 50%
+  PoliticaEscalaCpu:
+    Type: AWS::AutoScaling::ScalingPolicy
+    Properties:
+      AutoScalingGroupName: !Ref AutoScalingWeb
+      PolicyType: TargetTrackingScaling
+      TargetTrackingConfiguration:
+        PredefinedMetricSpecification:
+          PredefinedMetricType: ASGAverageCPUUtilization
+        TargetValue: 50
+
+Outputs:
+  UrlAplicacao:
+    Description: Endereco publico da aplicacao (abra no navegador)
+    Value: !Sub "http://${LoadBalancer.DNSName}"
+
+  VpcId:
+    Description: ID da VPC criada
+    Value: !Ref Vpc
+    Export:
+      Name: !Sub "${AWS::StackName}-VpcId"
+
+  Subnets:
+    Description: Subnets publicas
+    Value: !Join [",", [!Ref SubnetPublicaA, !Ref SubnetPublicaB]]
+
+  NomeAutoScaling:
+    Description: Nome do Auto Scaling Group
+    Value: !Ref AutoScalingWeb
